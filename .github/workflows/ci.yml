@@ -16,3 +16,5 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[test]"
       - run: pytest
+        env:
+          WEBHOOK_SIGNING_SECRET: ${{ secrets.WEBHOOK_SIGNING_SECRET }}
