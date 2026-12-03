@@ -1,0 +1,12 @@
+name: Open verify PR
+on: workflow_dispatch
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  open:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh pr create -R "$GITHUB_REPOSITORY" --base main --head verify-escalation --title "Verify escalation" --body "Temporary pull request that proves the escalation steps."
+        env:
+          GH_TOKEN: ${{ github.token }}
