@@ -29,12 +29,17 @@ jobs:
         env:
           MAX_REPAIR_ATTEMPTS: "2"
         run: |
+          if gh pr view "$PR" --json labels --jq '.labels[].name' | grep -qx needs-human; then
+            echo "#$PR needs a person. No repair this time."
+            exit 0
+          fi
           used=$(gh pr view "$PR" --json labels --jq '[.labels[].name | select(startswith("repair-attempt-")) | ltrimstr("repair-attempt-") | tonumber] | max // 0')
           echo "Repair attempts used on #$PR: $used of $MAX_REPAIR_ATTEMPTS"
           if [ "$used" -ge "$MAX_REPAIR_ATTEMPTS" ]; then
             gh pr edit "$PR" --add-label repair-limit-reached
             echo "Attempt limit reached. No repair this time."
             echo "should_repair=false" >> "$GITHUB_OUTPUT"
+            echo "should_escalate=true" >> "$GITHUB_OUTPUT"
           else
             next=$((used + 1))
             if [ "$used" -gt 0 ]; then
@@ -56,6 +61,7 @@ jobs:
         run: gh run view ${{ github.event.workflow_run.id }} --log-failed > failed.log
 
       - name: Repair with Claude Code
+        id: claude
         if: steps.gate.outputs.should_repair == 'true'
         uses: anthropics/claude-code-action@v1
         with:
@@ -67,7 +73,10 @@ jobs:
             - Never change, remove, or skip a test or an assertion under tests/.
             - Never edit a file the failure does not involve.
             - If the application code cannot fix the failure, change nothing.
-          claude_args: --max-turns 10 --tools "Read,Edit,Glob,Grep" --allowedTools "Read,Edit,Glob,Grep"
+            - If a missing secret or setting blocks the fix, or the error repeats, set needs_human to true.
+          claude_args: |
+            --max-turns 10 --tools "Read,Edit,Glob,Grep" --allowedTools "Read,Edit,Glob,Grep"
+            --json-schema '{"type":"object","properties":{"needs_human":{"type":"boolean"},"reason":{"type":"string"}},"required":["needs_human","reason"]}'
 
       - name: Push the repair
         if: steps.gate.outputs.should_repair == 'true'
@@ -83,3 +92,35 @@ jobs:
           fi
           git commit -m "Repair attempt for #$PR"
           git push "https://x-access-token:${REPAIR_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$BRANCH"
+
+      - name: Upload Claude's log
+        id: upload-trace
+        if: always() && steps.claude.outputs.execution_file != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-log
+          path: ${{ steps.claude.outputs.execution_file }}
+
+      - name: Hand off to a person
+        if: always()
+        env:
+          SHOULD_ESCALATE: ${{ steps.gate.outputs.should_escalate }}
+          ANSWER: ${{ steps.claude.outputs.structured_output }}
+          LOG_URL: ${{ steps.upload-trace.outputs.artifact-url }}
+          REVIEWER: ${{ vars.ESCALATION_REVIEWER }}
+        run: |
+          [ -n "$ANSWER" ] || ANSWER='{}'
+          needs_human=$(jq -r '.needs_human // false' <<< "$ANSWER")
+          reason=$(jq -r '.reason // "The repair attempt limit was reached."' <<< "$ANSWER")
+          if [ "$SHOULD_ESCALATE" != "true" ] && [ "$needs_human" != "true" ]; then
+            exit 0
+          fi
+          gh pr edit "$PR" --add-label needs-human
+          runs=$(gh run list --branch "$BRANCH" --limit 5 --json url,conclusion --jq '.[] | "- \(.url) (\(.conclusion))"')
+          gh pr comment "$PR" --body "Claude Code stopped repairing #$PR: $reason
+
+          Recent runs:
+          $runs
+
+          Claude's log: ${LOG_URL:-not uploaded}"
+          gh pr edit "$PR" --add-reviewer "$REVIEWER"
